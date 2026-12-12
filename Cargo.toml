@@ -1,0 +1,55 @@
+[package]
+name = "varnir-sdk"
+version = "0.10.0"
+edition = "2021"
+# The floor comes from the dependency graph rather than from this crate's own
+# code: reqwest pulls in the icu crates, which require 1.88. It was already the
+# floor before the HTTP client was added, through activeledger itself.
+rust-version = "1.88"
+description = "The Varnir SDK for Rust - identities, balances, payments and policy-scoped keys on Varnir."
+license = "MIT"
+homepage = "https://varnir.site"
+documentation = "https://docs.varnir.site/sdk/rust"
+repository = "https://github.com/Varnir/sdk-rust"
+keywords = ["varnir", "activeledger", "ledger", "payments", "post-quantum"]
+categories = ["cryptography::cryptocurrencies"]
+
+[dependencies]
+# Activeledger's own SDK does all the cryptography, the canonical JSON and the
+# transaction submission. From crates.io, which serves the 2.x line from 2.3.0
+# (the old 0.1.x crate there did not carry this API). Exact pin: the same
+# release the git tag named, so the golden vectors cannot move with it.
+activeledger = "=2.3.0"
+# SHA-256 for the Varnir identity hash, which is ours rather than upstream's
+# (see src/keys.rs). Calling a hash function is not implementing cryptography:
+# Go uses crypto/sha256, PHP hash(), .NET BouncyCastle's digest. Rust has no
+# SHA-256 in std, so the crate is named explicitly. It is already in the tree
+# via activeledger, so it costs no new dependency.
+sha2 = "0.10"
+# HMAC-SHA256 for verifying webhook deliveries (src/webhooks.rs). RustCrypto's
+# own, over the same sha2 - Rust has no HMAC in std, and hand-rolling one would
+# be implementing cryptography. Not a new crate either: it is already in the
+# tree via activeledger.
+hmac = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
+# HTTP. NOT a new dependency: activeledger already pulls reqwest (that is how
+# it talks to a node), so this only names the crate already in the graph and
+# turns on its blocking feature - which adds tokio features, not crates. The
+# alternative was an async client surface, which would push a runtime choice
+# onto every caller for four HTTP calls. A caller that already has a runtime,
+# or wants curl, implements `Transport` instead.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+# The OS random source, for an order's salt. Also already in the graph (k256
+# reaches it through rand_core), and named here rather than reached through
+# upstream's key generation because "give me 32 random bytes" should say so.
+getrandom = "0.2"
+
+[dev-dependencies]
+# The golden vectors are JSON; the tests read them with the same serde_json
+# the crate already depends on.
+# The vectors nest 512 levels deep (the depth boundary cases), past serde_json's
+# default parse limit of 128. Tests only: the library parses node replies with
+# its own parser (src/reply.rs) and does not turn this feature on for anyone.
+serde_json = { version = "1", features = ["float_roundtrip", "unbounded_depth"] }
