@@ -256,24 +256,33 @@ impl Client {
     /// gateway, is the authority on the signature and on the maker's balance
     /// at match time.
     pub fn post_order(&self, signed: &SignedOrder) -> Result<(), VarnirError> {
+        self.post_order_or_gate(signed).map_err(|(error, _)| error)
+    }
+
+    /// [`Client::post_order`], whose error also says whether a gateway asked
+    /// for approval: when another did not answer, the error is "unknown"
+    /// instead.
+    pub(crate) fn post_order_or_gate(&self, signed: &SignedOrder) -> Result<(), (VarnirError, bool)> {
         let body = transactions::canonical_string(
             &Object::new()
                 .set("order", signed.order.raw.clone())
                 .set("sig", signed.sig.as_str())
                 .set("orderHash", signed.order_hash.as_str()),
-        )?;
+        )
+        .map_err(|error| (error, false))?;
         let request = Request::new(Verb::Post, Base::Gateway, "/order").with_body(body, "text/plain");
 
         let mut refusals = Vec::new();
         let mut plan_limit = None;
         let mut approval_required = None;
+        let mut unanswered = false;
         for answer in self.transport.send_all(&request) {
             match answer {
-                Ok(response) if response.is_success() && !is_failure_body(&response.body) => {
-                    return Ok(())
-                }
+                // Only "ok" says it is booked; anything but "ok" or "fail" (a
+                // proxy's page) says nothing.
+                Ok(response) if response.is_success() && has_status(&response.body, "ok") => return Ok(()),
                 Ok(response) => {
-                    if response.is_success() {
+                    if response.is_success() && has_status(&response.body, "fail") {
                         let doc: serde_json::Value =
                             serde_json::from_str(&response.body).unwrap_or_default();
                         // The gateway's open-orders plan cap, and its approval
@@ -294,19 +303,34 @@ impl Client {
                                 message,
                             ));
                         }
+                    } else {
+                        unanswered = true;
                     }
                     refusals.push(first_line(&response.body));
                 }
-                Err(error) => refusals.push(error.message),
+                Err(error) => {
+                    unanswered = true;
+                    refusals.push(error.message);
+                }
             }
         }
-        if let Some(error) = plan_limit.or(approval_required) {
-            return Err(error);
+        // A gateway that did not answer may have booked the order, so a
+        // refusal from another is the answer only when every one refused.
+        let gated = plan_limit.is_none() && approval_required.is_some();
+        if let Some(error) = plan_limit.or(approval_required).filter(|_| !unanswered) {
+            return Err((error, gated));
         }
-        Err(VarnirError::unreachable(format!(
-            "no gateway accepted the order: {}",
-            refusals.join("; ")
-        )))
+        let message = if unanswered {
+            "the order may be resting: not every gateway answered. Check your open orders before placing it again. "
+        } else {
+            "no gateway accepted the order: "
+        };
+        Err((
+            VarnirError::unreachable(format!("{message}{}", refusals.join("; ")))
+                // One of them may have booked it; placing it again signs a second order.
+                .repeat_safe(refusals.is_empty()),
+            gated,
+        ))
     }
 
     /// Asks every gateway to drop one order from its in-memory book now.
@@ -395,7 +419,14 @@ impl Client {
             &self.namespace,
             self.expire(),
         );
-        Ok(self.submit(tx, &self.identity)?.umid)
+        let umid = self.submit(tx, &self.identity)?.umid;
+        if umid.is_empty() {
+            return Err(VarnirError::with_code(
+                ErrorCode::OutcomeUnknown,
+                "The ledger accepted the fill but returned no transaction id to track it by.",
+            ));
+        }
+        Ok(umid)
     }
 
     /// Settles two resting orders against each other, with this client as the
@@ -657,8 +688,10 @@ impl Client {
                 // the book can lag the on-ledger marker, and the live matcher
                 // may settle a resting maker first. Try the next best maker
                 // rather than failing the whole market order. Any OTHER error
-                // is real and propagates.
-                Err(error) if error.code == ErrorCode::AlreadySettled => {
+                // is real and propagates, and so does this one after a lost
+                // reply: it can be OUR fill that settled the order, and the
+                // next order would be a second payment.
+                Err(error) if error.code == ErrorCode::AlreadySettled && !error.after_transport_failure => {
                     saw_raced = true;
                     continue;
                 }
@@ -737,9 +770,9 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 
 /// minigate answers an error path with `{"status":"fail"}` on a 200, so the
 /// status code alone would read that as acceptance.
-fn is_failure_body(body: &str) -> bool {
+fn has_status(body: &str, status: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
-        .map(|doc| doc["status"] == "fail")
+        .map(|doc| doc["status"] == status)
         .unwrap_or(false)
 }
 

@@ -665,6 +665,15 @@ impl Client {
                 // (and pass it as wallet_id).
                 error.set_wallet_id(claimed.clone());
             }
+            if !claimed_ids.is_empty() {
+                // The same call again would claim another wallet.
+                error.retryable = false;
+            }
+            if fixed.is_some() {
+                // The retry token makes the same call safe to repeat: it finds
+                // the first call's invoice, and never claims again.
+                return error.repeat_safe(true);
+            }
             error
         })
     }
@@ -2208,7 +2217,14 @@ impl Client {
             body = body.set("newWallets", true);
         }
 
-        let body_text = canonical_string(&body)?;
+        // The wallets are this identity's from here on: every failure names the first.
+        let name_wallet = |mut error: VarnirError| {
+            if let Some(wallet) = created.as_ref().and_then(|wallets| wallets.first()) {
+                error.set_wallet_id(wallet.id.clone());
+            }
+            error
+        };
+        let body_text = canonical_string(&body).map_err(name_wallet)?;
         let mut attempt = 0;
         let doc = loop {
             // Signed per attempt: the signature covers a timestamp.
@@ -2233,14 +2249,15 @@ impl Client {
                     attempt += 1;
                     std::thread::sleep(self.new_wallet_invoice_retry_delay);
                 }
-                Err(error) => return Err(error),
+                // It may have been created; the same call again creates a second one.
+                Err(error) => return Err(name_wallet(error).repeat_safe(false)),
             }
         };
 
         let (Some(id), Some(path)) = (doc["id"].as_str(), doc["url"].as_str()) else {
-            return Err(VarnirError::validation(
+            return Err(name_wallet(VarnirError::validation(
                 "create_scanner_invoice: the API accepted the request but returned no invoice to use",
-            ));
+            )));
         };
         Ok(ScannerInvoice {
             id: id.to_string(),

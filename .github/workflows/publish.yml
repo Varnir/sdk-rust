@@ -1,0 +1,61 @@
+# Publish the varnir-sdk crate to crates.io when a v* tag is pushed.
+#
+# This repository is a one-way export from the Varnir monorepo: this file is
+# written by the export, and the monorepo's sync workflow pushes the tag.
+# The tag must equal "v" + the version in Cargo.toml, or nothing publishes.
+#
+# Set up once, by a person (crates.io trusted publishing, no token stored here):
+#   1. crates.io adds a trusted publisher only to a crate that exists, so the
+#      first version of varnir-sdk is published by hand (`cargo publish` with
+#      a personal token, from a checkout of the first v* tag).
+#   2. On crates.io, crate varnir-sdk -> Settings -> Trusted Publishing ->
+#      GitHub:
+#        Repository owner:  Varnir
+#        Repository name:   sdk-rust
+#        Workflow filename: publish.yml
+#        Environment:       crates-io
+#   3. In this repository: Settings -> Environments -> new environment
+#      "crates-io" (limited to tags v*, with required reviewers).
+#   Also: a tag ruleset on this repository restricting creation, update and
+#   deletion of v* tags to the sync account; a v* tag is the publish switch.
+name: Publish to crates.io
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# The tests run in a job with no publish rights. The publish job builds
+# nothing (`--no-verify`), so no build script runs beside the token.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The tag matches Cargo.toml
+        run: test "v$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')" = "$GITHUB_REF_NAME"
+      - run: targets=""; for f in tests/*.rs; do n=$(basename "$f" .rs); case "$n" in node_read_*) ;; *) targets="$targets --test $n" ;; esac; done; cargo test -q --locked --lib $targets
+      - run: cargo package --locked
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

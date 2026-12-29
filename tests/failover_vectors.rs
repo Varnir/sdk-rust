@@ -17,19 +17,22 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use varnir_sdk::transport::read_ledger_response;
-use varnir_sdk::{HttpTransport, Transport};
+use varnir_sdk::{Client, ClientOptions, HttpTransport, OrderLeg, Request, Response, Transport, VarnirError, Verb};
 
 #[derive(serde::Deserialize)]
 struct Answer {
     kind: String,
     #[serde(default)]
-    body: Option<serde_json::Value>,
+    body: serde_json::Value,
     #[serde(default)]
     status: Option<u16>,
+    /// An "unreadable" answer's body, when it is not the default page.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -40,8 +43,21 @@ struct Case {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Vectors {
     cases: Vec<Case>,
+    market_orders: Vec<MarketCase>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MarketCase {
+    name: String,
+    book: serde_json::Value,
+    give: serde_json::Value,
+    want_network: String,
+    answers: Vec<Answer>,
+    expected: serde_json::Value,
 }
 
 /// A one-shot HTTP server: accepts exactly one connection and answers with a
@@ -80,10 +96,10 @@ fn closed_port() -> String {
 fn node_url(answer: &Answer, hits: &Arc<AtomicUsize>) -> String {
     match answer.kind.as_str() {
         "transport" => closed_port(),
-        "unreadable" => one_shot_server(502, "<html>502</html>".to_string(), hits.clone()),
+        "unreadable" => one_shot_server(502, answer.text.clone().unwrap_or_else(|| "<html>502</html>".to_string()), hits.clone()),
         _ => {
             let status = answer.status.unwrap_or(200);
-            let body = answer.body.as_ref().expect("a \"body\" answer must carry a body").to_string();
+            let body = answer.body.to_string();
             one_shot_server(status, body, hits.clone())
         }
     }
@@ -142,6 +158,17 @@ fn failover_matches_typescript() {
                 );
                 let want_prior_umid = case.expected["priorUmid"].as_str().map(str::to_string);
                 assert_eq!(error.prior_umid, want_prior_umid, "case {} priorUmid", case.name);
+                assert_eq!(error.umid(), case.expected["umid"].as_str(), "case {} umid", case.name);
+                if let Some(given) = case.expected.get("errors") {
+                    // null: the node gave no error, so the message is this SDK's own.
+                    let want: Vec<String> = match given.as_array() {
+                        Some(list) => list.iter().map(|e| e.as_str().unwrap().to_string()).collect(),
+                        None => vec![error.message.clone()],
+                    };
+                    assert_eq!(error.errors(), want, "case {} errors", case.name);
+                    let message = case.expected["message"].as_str().unwrap_or(&error.message);
+                    assert_eq!(error.message, message, "case {} message", case.name);
+                }
             }
             _ => {
                 let error =
@@ -152,6 +179,78 @@ fn failover_matches_typescript() {
                     "case {} code",
                     case.name
                 );
+                assert_eq!(Some(error.retryable), case.expected["retryable"].as_bool(), "case {} retryable", case.name);
+            }
+        }
+    }
+}
+
+/// The order book on a read, and the next scripted answer on each submission,
+/// walking four nodes on a transport failure as `HttpTransport` does.
+struct ScriptedMarket {
+    book: String,
+    answers: Mutex<std::vec::IntoIter<Answer>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl Transport for ScriptedMarket {
+    fn send(&self, request: &Request) -> Result<Response, VarnirError> {
+        assert_eq!(request.verb, Verb::Get, "a submission goes through submit()");
+        Ok(Response { status: 200, body: self.book.clone() })
+    }
+
+    fn submit(&self, _body: String) -> Result<(String, bool), VarnirError> {
+        let mut had_transport_failure = false;
+        for _node in 0..4 {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let answer = self.answers.lock().unwrap().next().expect("an answer for this request");
+            if answer.kind != "transport" {
+                return Ok((answer.body.to_string(), had_transport_failure));
+            }
+            had_transport_failure = true;
+        }
+        Err(VarnirError::unreachable("no node answered"))
+    }
+}
+
+/// After a lost reply, "already filled" can be about our own fill: a fill of
+/// the next order would pay twice.
+#[test]
+fn market_order_matches_typescript() {
+    let raw = std::fs::read_to_string("tests/vectors/failover.json").expect("read tests/vectors/failover.json");
+    let vectors: Vectors = serde_json::from_str(&raw).expect("parse tests/vectors/failover.json");
+    assert!(!vectors.market_orders.is_empty(), "no market order cases loaded");
+
+    for case in vectors.market_orders {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut options = ClientOptions::new(
+            "3518a21e0e856e212dd79ab6e381d598388794c9b76f05258845fd2f07b4d256",
+            "0xe01fea8a48e2854fdd0255c12b1d704967d9401f11c3f4980006ced8977574dc",
+        );
+        options.swap_contract = Some("0a1bfa700f4d0798442c985c6b677a2819e3c67250fda438bca377c4fb7dff29".to_string());
+        options.transport = Some(Box::new(ScriptedMarket {
+            book: case.book.to_string(),
+            answers: Mutex::new(case.answers.into_iter()),
+            calls: calls.clone(),
+        }));
+        let client = Client::new(options).expect("client");
+        let give = OrderLeg::native(case.give["chain"].as_str().unwrap(), case.give["amount"].as_str().unwrap());
+        let result = client.market_order(&give, &case.want_network, None, None);
+
+        assert_eq!(calls.load(Ordering::SeqCst) as u64, case.expected["calls"].as_u64().unwrap(), "case {} node calls", case.name);
+        if case.expected["outcome"] == "committed" {
+            let fills = result.unwrap_or_else(|e| panic!("case {}: {e}", case.name)).fills;
+            assert_eq!(fills.len(), 1, "case {}", case.name);
+            assert_eq!(fills[0].0, case.expected["umid"].as_str().unwrap(), "case {}", case.name);
+            assert_eq!(fills[0].1, case.expected["orderHash"].as_str().unwrap(), "case {}", case.name);
+        } else {
+            let error = result.expect_err(&format!("case {}: expected an error", case.name));
+            assert_eq!(error.code.as_str(), case.expected["code"].as_str().unwrap(), "case {}", case.name);
+            if case.expected["outcome"] == "rejection" {
+                assert_eq!(Some(error.after_transport_failure), case.expected["afterTransportFailure"].as_bool(), "case {}", case.name);
+                assert_eq!(error.message, case.expected["message"].as_str().unwrap(), "case {}", case.name);
+            } else {
+                assert_eq!(Some(error.retryable), case.expected["retryable"].as_bool(), "case {} retryable", case.name);
             }
         }
     }

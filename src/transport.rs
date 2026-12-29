@@ -15,7 +15,8 @@
 
 use std::time::Duration;
 
-use crate::{ErrorCode, VarnirError};
+use crate::errors::LedgerAnswer;
+use crate::VarnirError;
 
 /// The HTTP method, spelled as the vectors spell it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,7 +535,9 @@ impl Transport for HttpTransport {
             "none of the {} hosts answered / ({last}) - this is a transport failure, \
              NOT an answer, and a write may or may not have landed",
             hosts.len(),
-        )))
+        ))
+        // Any of them may have committed it and lost the reply.
+        .repeat_safe(false))
     }
 }
 
@@ -546,6 +549,91 @@ pub struct LedgerReceipt {
     /// as one of these rather than as an error.
     pub new_streams: Vec<String>,
     pub raw: serde_json::Value,
+}
+
+/// The rest of `text` after `prefix`, when the prefix ends at a word boundary.
+fn after_word<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.strip_prefix(prefix)
+        .filter(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn is_umid(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_not_confirmed(error: &str) -> bool {
+    after_word(error, "Result not confirmed").is_some()
+}
+
+/// The entry node's own answers that do not decide the transaction. Anchored:
+/// a contract's refusal that merely quotes one of them is still a refusal.
+fn is_undecided(error: &str) -> bool {
+    is_not_confirmed(error)
+        || after_word(error, "Transaction Expired").is_some()
+        || after_word(error, "Transaction Exists").is_some()
+        || error.strip_prefix("Could not check whether ").is_some_and(|rest| {
+            rest.get(..64).is_some_and(is_umid) && after_word(&rest[64..], " was already accepted").is_some()
+        })
+}
+
+/// The umid an undecided answer names: the one the node resent the
+/// transaction under when it says so.
+fn umid_named(error: &str) -> Option<String> {
+    let resent = error
+        .rsplit_once("(resent as ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .filter(|umid| is_umid(umid));
+    resent
+        .or_else(|| (0..error.len()).find_map(|at| error.get(at..at + 64).filter(|part| is_umid(part))))
+        .map(str::to_string)
+}
+
+/// The rejection for a node's answer in which nothing committed.
+///
+/// Every error is read: an undecided one is the message wherever it is in the
+/// list, so `code` is never that of the refusal beside it (a caller would act
+/// on that). The one exception is onboarding's "Stream Name Exists": that name
+/// is taken whatever became of this transaction.
+fn rejection_of(parsed: &serde_json::Value, had_transport_failure: bool) -> VarnirError {
+    let summary = &parsed["$summary"];
+    let mut errors: Vec<String> = summary["errors"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| match item {
+                    serde_json::Value::String(text) => text.clone(),
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let undecided = errors
+        .iter()
+        .find(|e| is_not_confirmed(e))
+        .or_else(|| errors.iter().find(|e| is_undecided(e)))
+        .cloned();
+    let (message, unknown) = match (&undecided, errors.first()) {
+        (Some(undecided), _) => {
+            let exists = errors.iter().find(|e| e.to_lowercase().contains("stream name exists"));
+            (exists.unwrap_or(undecided).clone(), true)
+        }
+        (None, Some(first)) => (first.clone(), had_transport_failure),
+        (None, None) => {
+            let message = if summary.is_object() {
+                "the ledger answered no commits and no errors: the outcome is unknown".to_string()
+            } else {
+                let said: String = parsed.to_string().chars().take(200).collect();
+                format!("the node answered without a result ({said}): the outcome is unknown")
+            };
+            errors.push(message.clone());
+            (message, true)
+        }
+    };
+    let mut error = VarnirError::from_rejection_after(message, unknown);
+    error.answer = Some(Box::new(LedgerAnswer { umid: undecided.as_deref().and_then(umid_named), errors }));
+    error
 }
 
 /// Reads a node's answer to a submitted transaction.
@@ -568,7 +656,9 @@ pub struct LedgerReceipt {
 /// `had_transport_failure` is `Client::submit`'s node loop reporting whether
 /// an EARLIER node in the same call failed at the transport level before
 /// this body was received; it is stamped onto a resulting rejection as
-/// [`VarnirError::after_transport_failure`].
+/// [`VarnirError::after_transport_failure`]. An answer that does not say
+/// whether the transaction committed is an unknown outcome too, and carries
+/// the same flag.
 pub fn read_ledger_response(body: &str, had_transport_failure: bool) -> Result<LedgerReceipt, VarnirError> {
     let parsed: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| VarnirError::validation(format!("the node returned unreadable JSON: {e}")))?;
@@ -576,23 +666,7 @@ pub fn read_ledger_response(body: &str, had_transport_failure: bool) -> Result<L
     let committed = summary["commit"].as_i64().unwrap_or(0) > 0;
 
     if !committed {
-        let reason = summary["errors"]
-            .as_array()
-            .and_then(|errors| errors.first())
-            .map(|first| match first.as_str() {
-                Some(text) => text.to_string(),
-                None => first.to_string(),
-            });
-        return Err(match reason {
-            Some(reason) => VarnirError::from_rejection_after(reason, had_transport_failure),
-            // Neither a commit nor a reason is not a shape the ledger is known
-            // to produce. Refusing to guess beats reporting a payment either
-            // way.
-            None => VarnirError::with_code(
-                ErrorCode::ContractRejected,
-                "the ledger committed nothing and gave no reason",
-            ),
-        });
+        return Err(rejection_of(&parsed, had_transport_failure));
     }
 
     let new_streams = parsed["$streams"]["new"]
@@ -615,6 +689,7 @@ pub fn read_ledger_response(body: &str, had_transport_failure: bool) -> Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ErrorCode;
 
     /// The one that matters: a COMMITTED transaction that also carries an
     /// error must read as success. The opposite reading is a double send.
@@ -637,5 +712,25 @@ mod tests {
     fn no_commit_and_no_reason_is_refused_rather_than_guessed() {
         let error = read_ledger_response(r#"{"$summary":{"commit":0}}"#, false).unwrap_err();
         assert_eq!(error.code, ErrorCode::ContractRejected);
+        assert!(error.after_transport_failure, "an unknown outcome, never a clean refusal");
+    }
+
+    /// The anchors and word boundaries the reference's patterns have.
+    #[test]
+    fn undecided_answers_are_matched_whole() {
+        let umid = "a".repeat(64);
+        assert!(is_undecided("Transaction Exists"));
+        assert!(is_undecided(&format!("Could not check whether {umid} was already accepted, try again shortly")));
+        for refusal in [
+            "Transaction Existsing".to_string(),
+            " Transaction Exists".to_string(),
+            "transaction exists".to_string(),
+            "Could not check whether that was already accepted".to_string(),
+            format!("Could not check whether {}\u{e9} was already accepted", "a".repeat(63)),
+        ] {
+            assert!(!is_undecided(&refusal), "{refusal}");
+        }
+        assert_eq!(umid_named(&format!("caf\u{e9} {umid}")), Some(umid));
+        assert_eq!(umid_named("Transaction Expired : 1"), None);
     }
 }

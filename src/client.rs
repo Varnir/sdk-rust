@@ -377,7 +377,8 @@ impl Client {
             // but the collision is real and its answer is simply the computed
             // id. Onboarding is single-use and, once done, terminal.
             Err(error) if error.code == ErrorCode::AlreadySettled => Ok(client),
-            Err(error) => Err(error),
+            // Onboarding the same key again returns the identity it already made.
+            Err(error) => Err(error.repeat_safe(true)),
         }
     }
 
@@ -507,7 +508,10 @@ impl Client {
 
     pub(crate) fn submit_envelope(&self, envelope: Object) -> Result<LedgerReceipt, VarnirError> {
         let body = transactions::canonical_string(&envelope)?;
-        let (response_body, had_transport_failure) = self.transport.submit(body)?;
+        // Not retryable, whatever a caller's own Transport says: a node may
+        // have committed it and lost the reply.
+        let (response_body, had_transport_failure) =
+            self.transport.submit(body).map_err(|error| error.repeat_safe(false))?;
         read_ledger_response(&response_body, had_transport_failure)
     }
 
@@ -2339,7 +2343,8 @@ impl Client {
                     already_left: true,
                 })
             }
-            Err(error) => Err(error),
+            // Leaving again after a leave that did land answers already_left.
+            Err(error) => Err(error.repeat_safe(true)),
         }
     }
 

@@ -1422,6 +1422,29 @@ fn new_wallets_refuses_before_any_wallet_is_created() {
     }
 }
 
+#[test]
+fn an_invoice_failure_after_the_wallets_were_assigned_names_the_wallet() {
+    // Refused, then answered with no invoice in it.
+    for (status, body) in [(400, r#"{"error":"Plan limit reached"}"#), (200, "{}")] {
+        let (client, _) = client_with(move |request: &Request| {
+            if request.path == "/api/invoices" {
+                return Response { status, body: body.to_string() };
+            }
+            new_wallets_reply(request)
+        });
+        let error = client
+            .create_scanner_invoice(&NewScannerInvoice {
+                new_wallets: Some(NewInvoiceWallets { chains: vec!["niles".into()], key_method: None }),
+                name: "x".to_string(),
+                amount: "1".to_string(),
+                ..NewScannerInvoice::default()
+            })
+            .expect_err("no invoice");
+        assert!(!error.retryable, "{status}");
+        assert_eq!(error.wallet_id(), Some("W-NILE"), "{status}");
+    }
+}
+
 /// Refuses the first invoice POST the way the API does while a new wallet
 /// has not reached the wallet index yet, then answers as `new_wallets_reply`.
 fn lagging_index_reply() -> impl Fn(&Request) -> Response + Send + Sync + 'static {

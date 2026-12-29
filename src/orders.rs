@@ -325,7 +325,10 @@ impl Client {
     ///
     /// When this client judged that no approval was needed but the gateways
     /// refuse the order with `APPROVAL_REQUIRED` (state changed between the
-    /// read and the post), it raises THAT signed order for approval once.
+    /// read and the post), it raises THAT signed order for approval once. The
+    /// same when one gateway asked for approval and another did not answer:
+    /// the proposal names the same order, so it settles once whatever that one
+    /// booked.
     pub fn place_order(
         &self,
         give: &OrderLeg,
@@ -339,12 +342,17 @@ impl Client {
                 .map(PlacedOrder::AwaitingApproval);
         }
         let signed = self.create_order(give, want, expire_ms, salt)?;
-        match self.post_order(&signed) {
+        match self.post_order_or_gate(&signed) {
             Ok(()) => Ok(PlacedOrder::Posted(signed)),
-            Err(error) if error.code == ErrorCode::TreasuryGated => self
+            Err((error, _)) if error.code == ErrorCode::TreasuryGated => self
                 .submit_order_proposal(signed)
                 .map(PlacedOrder::AwaitingApproval),
-            Err(error) => Err(error),
+            // A refused proposal does not settle whether the order is on a book.
+            Err((error, true)) if error.code == ErrorCode::NodeUnreachable => self
+                .submit_order_proposal(signed)
+                .map(PlacedOrder::AwaitingApproval)
+                .map_err(|proposal| if proposal.code == ErrorCode::OutcomeUnknown { proposal } else { error }),
+            Err((error, _)) => Err(error),
         }
     }
 

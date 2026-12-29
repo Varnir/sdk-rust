@@ -3059,12 +3059,12 @@ fn m2_a_claimed_wallet_the_ledger_shows_late_is_waited_for() {
 }
 
 #[test]
-fn m2_a_claimed_wallet_that_never_shows_is_a_retryable_error_carrying_its_id() {
+fn m2_a_claimed_wallet_that_never_shows_is_not_retryable_and_carries_its_id() {
     let e = Env::new();
     e.st().unreadable.insert(w3());
     let error = fail(e.create(&nile("1")));
     assert_eq!(error.code, ErrorCode::NodeUnreachable);
-    assert!(error.retryable);
+    assert!(!error.retryable, "the same call again claims another wallet");
     assert_eq!(error.wallet_id(), Some(w3().as_str()));
     assert_eq!(e.sent_count(), 0);
 }
@@ -3353,6 +3353,7 @@ fn a_no_token_create_where_every_node_fails_is_an_unknown_outcome_not_a_retry() 
     let fixed = now() + 120_000;
     let error = fail(e.create(&token("1", fixed)));
     assert_eq!(error.code, ErrorCode::NodeUnreachable);
+    assert!(error.retryable);
 }
 
 #[test]

@@ -161,7 +161,11 @@ pub struct VarnirError {
     /// The underlying text, kept verbatim. A classifier that discarded it
     /// would leave a caller unable to see what the ledger actually said.
     pub message: String,
-    /// True when the same call may later succeed - transport failures only.
+    /// True when the same call may be made again without checking anything:
+    /// a read nobody answered, or a failure before anything was sent. False
+    /// on `NODE_UNREACHABLE` from a submitted write: a node may have
+    /// committed it and lost the reply, and calling again signs a new
+    /// transaction, which can pay twice.
     pub retryable: bool,
     /// The HTTP status a gateway answered with, when this came from a
     /// status-checked read (`Transport::get_checked`) rather than from the
@@ -185,7 +189,16 @@ pub struct VarnirError {
     /// caller must then treat the outcome as unknown, not as a clean
     /// refusal it can edit and retry. `false` for every VarnirError not
     /// built from `read_ledger_response`.
+    ///
+    /// Also true, with no transport failure, for an answer that does not say
+    /// whether the transaction committed: "Result not confirmed",
+    /// "Transaction Expired", "Transaction Exists", "Could not check whether
+    /// ...", no commits with no errors, or a reply with no `$summary`.
     pub after_transport_failure: bool,
+    /// What the node said when it refused, or when its answer did not decide
+    /// the transaction. Read through [`VarnirError::umid`] and
+    /// [`VarnirError::errors`]. Boxed, as `hold` is.
+    pub answer: Option<Box<LedgerAnswer>>,
     /// Set only when `code` is `ErrorCode::OutcomeUnknown`: the transaction
     /// that committed but whose result was not yet readable.
     pub committed_umid: Option<String>,
@@ -202,6 +215,14 @@ pub struct VarnirError {
     /// returned by value from nearly everything, and the deep-nesting vectors
     /// recurse through it.
     pub invoice: Option<Box<InvoiceErrorDetails>>,
+}
+
+/// The parts of a node's uncommitted answer a [`VarnirError`] carries beside
+/// its message.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LedgerAnswer {
+    pub umid: Option<String>,
+    pub errors: Vec<String>,
 }
 
 /// The invoice-specific part of a [`VarnirError`].
@@ -251,6 +272,7 @@ impl VarnirError {
             prior_umid: None,
             prior_at: None,
             after_transport_failure: false,
+            answer: None,
             committed_umid: None,
             hold: None,
             wallet_check: None,
@@ -275,6 +297,15 @@ impl VarnirError {
 
     pub fn unreachable(message: impl Into<String>) -> Self {
         Self { retryable: true, ..Self::blank(ErrorCode::NodeUnreachable, message.into()) }
+    }
+
+    /// Sets [`Self::retryable`] on a transport failure, for the callers that
+    /// know whether repeating the call is safe. Any other error is unchanged.
+    pub(crate) fn repeat_safe(mut self, safe: bool) -> Self {
+        if self.code == ErrorCode::NodeUnreachable {
+            self.retryable = safe;
+        }
+        self
     }
 
     /// A status-checked gateway read (`Transport::get_checked`) that every
@@ -323,6 +354,19 @@ impl VarnirError {
 
     pub fn is_policy(&self) -> bool {
         self.code.is_policy()
+    }
+
+    /// The transaction to look up, when an undecided answer names it (the new
+    /// umid when the node resent it under one). Not finding it does not prove
+    /// that nothing committed.
+    pub fn umid(&self) -> Option<&str> {
+        self.answer.as_deref().and_then(|answer| answer.umid.as_deref())
+    }
+
+    /// Every error the node gave with a rejection, in its order. Empty when
+    /// this did not come from a node's answer.
+    pub fn errors(&self) -> &[String] {
+        self.answer.as_deref().map_or(&[], |answer| &answer.errors)
     }
 
     /// The next free amount (raw units) an `INVOICE_AMOUNT_TAKEN <n>` refusal

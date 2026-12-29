@@ -1728,7 +1728,9 @@ impl Client {
             "none of the {} ledger nodes answered ({last}) - this is a transport failure, \
              NOT an answer, and a write may or may not have landed",
             order.len(),
-        )))
+        ))
+        // Any of them may have committed it and lost the reply.
+        .repeat_safe(!had_transport_failure))
     }
 
     /// Sends a signed envelope through the entry node for `label`, then the
@@ -1744,19 +1746,12 @@ impl Client {
             let outcome = self
                 .submit_through_nodes(&order, &body)
                 .and_then(|(answer, failed)| read_ledger_response(&answer, failed));
-            let mut error = match outcome {
+            let error = match outcome {
                 Ok(receipt) => return Ok(receipt),
                 Err(error) => error,
             };
             // Anything but a rejection (the nodes did not answer at all) is returned as it is.
             if error.code == ErrorCode::NodeUnreachable {
-                return Err(error);
-            }
-            // On a resend, "Transaction Exists" means an earlier send of these exact bytes is on the
-            // ledger: it may have committed after all. Never a clean refusal the caller may edit and
-            // send again (it could pay twice), so it is marked an unknown outcome.
-            if attempt > 1 && error.message.contains("Transaction Exists") {
-                error.after_transport_failure = true;
                 return Err(error);
             }
             if error.after_transport_failure || !is_lock_refusal(&error.message) || attempt >= LOCK_RETRY_ATTEMPTS {
@@ -1951,7 +1946,7 @@ pub fn proposal_escrow_shard(proposal_doc: &Value) -> Option<String> {
 /// The shape a member's self-tagged transfer is sent in (chain-client
 /// `feeBoundShape`), from the gateway-shape `tx` [`build_membership_transfer`]
 /// returns, the fee quoted at build time and the caller's OPTIONAL cap
-/// `max_fee` (smallest unit; optional by Adam's decision of 2026-11-30, HIGHLY
+/// `max_fee` (smallest unit; optional, HIGHLY
 /// RECOMMENDED: pass the fee the user was shown). The ledger: no cap, the send
 /// processes (refused if the fee is above 3% of the amount, and refused right after a
 /// fee rise until a cap is signed); fee <= cap, it processes; fee > cap, it

@@ -104,7 +104,7 @@ pub use invoices::{
     InvoiceFeeTerms, MemberPayInvoice, PayInvoiceApprovalOptions, PayInvoiceFields, PayInvoiceKey, PayInvoiceKind, PayInvoiceRefusal, PayerTenancy, InvoiceFees,
     InvoiceTenantTag, INVOICE_DEFAULT_TTL_MS,
 };
-pub use errors::{classify_rejection, parse_held_until, parse_repeat_refusal, ErrorCode, HeldPayment, InvoiceErrorDetails, VarnirError};
+pub use errors::{classify_rejection, parse_held_until, parse_repeat_refusal, ErrorCode, HeldPayment, InvoiceErrorDetails, LedgerAnswer, VarnirError};
 pub use helpers::{
     advanced_offered_on, find_lookalike, markets_access_message, membership_master_of, parse_plan_limit,
     payout_status, payout_status_with_refund, plan_limit_message, sign_message, signed_message_problem,

@@ -19,7 +19,7 @@ categories = ["cryptography::cryptocurrencies"]
 # transaction submission. From crates.io, which serves the 2.x line from 2.3.0
 # (the old 0.1.x crate there did not carry this API). Exact pin: the same
 # release the git tag named, so the golden vectors cannot move with it.
-activeledger = "=2.3.0"
+activeledger = "=2.7.0"
 # SHA-256 for the Varnir identity hash, which is ours rather than upstream's
 # (see src/keys.rs). Calling a hash function is not implementing cryptography:
 # Go uses crypto/sha256, PHP hash(), .NET BouncyCastle's digest. Rust has no
