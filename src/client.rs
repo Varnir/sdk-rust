@@ -2010,6 +2010,7 @@ impl Client {
         }
         let contract = self.require_contract(&self.keys_contract, "keys_contract", "add_key")?;
         let (_, on_wire) = keys::on_wire_public_key(public_key)?;
+        self.refuse_owner_key(&on_wire)?;
         let tx = transactions::add_key(
             &self.identity,
             &on_wire,
@@ -2107,6 +2108,7 @@ impl Client {
             self.check_key_expire(expire, &on_wire)?;
             add = add.set("expire", expire);
         }
+        self.refuse_owner_key(&on_wire)?;
         if let Some(policy) = &options.policy {
             for (asset, rule) in &policy.rules {
                 if rule.period_cap.is_some() && rule.window_ms.is_none() {
@@ -2186,6 +2188,23 @@ impl Client {
             .set("$i", Object::new().set("owner", owner))
             .set("$expire", self.expire());
         Ok(self.submit(tx, &self.identity)?.umid)
+    }
+
+    /// Refuses an add that names this identity's owner key: adding a key that
+    /// is already attached REPLACES it. Only the owner key can sign a key
+    /// change, so the key signing this one is the owner's too.
+    fn refuse_owner_key(&self, on_wire: &str) -> Result<(), VarnirError> {
+        let (_, own) = keys::on_wire_public_key(&self.public_key)?;
+        if keys::compute_identity(on_wire)? == self.identity
+            || own == on_wire
+            || same_public_key(&self.public_key, on_wire)
+        {
+            return Err(VarnirError::validation(
+                "addKey: that is this identity's own stake-100 owner key. Adding it would replace it with a lesser \
+                 key, and nothing could re-key the identity again.",
+            ));
+        }
+        Ok(())
     }
 
     /// The client-side fail-fast for [`AddKeyOptions::expire`], mirroring

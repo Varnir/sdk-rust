@@ -550,6 +550,42 @@ fn add_key_refuses_an_expiry_on_the_owner_key() {
 }
 
 #[test]
+fn add_key_refuses_the_owner_key_in_every_role() {
+    // Adding an attached key replaces it, so this would leave the identity
+    // with no owner. The key the identity was computed from is the owner's,
+    // and so is the key that signs the change (OWN_WIRE_KEY).
+    let founded = compute_identity(OTHER_KEY).unwrap();
+    let shouted = OWN_WIRE_KEY[2..].to_uppercase();
+    for (identity, key) in [
+        (IDENTITY, OWN_WIRE_KEY),
+        (IDENTITY, shouted.as_str()),
+        (founded.as_str(), OTHER_KEY),
+    ] {
+        let (client, seen) = client(identity, PRIVATE_KEY, Box::new(|_| ok(COMMITTED)));
+        let mut errors = vec![client.add_key(key, SECP256K1).expect_err("must refuse")];
+        for role in [
+            AddKeyRole::Proposer,
+            AddKeyRole::Dual,
+            AddKeyRole::Verifier,
+            AddKeyRole::Readonly,
+            AddKeyRole::Offledger,
+        ] {
+            let options = AddKeyOptions::new(key, role);
+            errors.push(client.add_key_with(&options).expect_err("must refuse"));
+        }
+        for error in errors {
+            assert_eq!(error.code, ErrorCode::Validation);
+            assert!(
+                error.message.contains("own stake-100 owner key"),
+                "{}",
+                error.message
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
+    }
+}
+
+#[test]
 fn add_key_refuses_an_expiry_that_would_leave_every_key_expiring() {
     // The only authority without an expiry is the key being given one.
     let (client, seen) = client(
